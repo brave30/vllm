@@ -44,6 +44,7 @@ class _Batch:
     num_scheduled_tokens: torch.Tensor  # np-like, only .max() is used
     idx_mapping: torch.Tensor
     query_start_loc: torch.Tensor
+    positions: torch.Tensor | None = None
 
 
 def _make_state() -> PromptEmbedsState:
@@ -151,3 +152,25 @@ def test_index_reuse_clears_stale_entry():
 
     torch.testing.assert_close(out[0:2], base[0:2])
     torch.testing.assert_close(out[2:4], other.to(DEVICE))
+
+
+def test_draft_overlay_reads_next_position_per_request():
+    state = _make_state()
+    embeds = torch.randn(5, HIDDEN)
+    state.add_request(
+        3, _NewReqData("mixed", embeds, [True, False, True, False, False])
+    )
+    state.add_request(1, _NewReqData("pure", embeds))
+    state.apply_staged_writes()
+
+    batch = _batch(num_scheduled=[3, 2], idx_mapping=[3, 1])
+    batch.positions = torch.tensor([0, 1, 2, 3, 4], device=DEVICE)
+    base = torch.randn(5, HIDDEN, device=DEVICE)
+    out = base.clone()
+    state.apply(batch, None, out)
+
+    # Mixed row 2 keeps its token lookup. The final slot of the first
+    # request reads ahead into its next chunk. The second ends in decode.
+    expected = base.clone()
+    expected[[0, 2, 3]] = embeds[[1, 3, 4]].to(DEVICE)
+    torch.testing.assert_close(out, expected)

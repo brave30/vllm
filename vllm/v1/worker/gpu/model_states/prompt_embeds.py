@@ -70,7 +70,7 @@ class PromptEmbedsState:
     def apply(
         self,
         input_batch: InputBatch,
-        num_computed_tokens: torch.Tensor,
+        num_computed_tokens: torch.Tensor | None,
         inputs_embeds: torch.Tensor,
     ) -> None:
         """Overlay prompt embeddings onto `inputs_embeds` for the batch."""
@@ -78,6 +78,7 @@ class PromptEmbedsState:
             return
         # The kernel reinterprets raw source pointers as inputs_embeds' dtype.
         assert inputs_embeds.dtype == self.dtype
+        assert inputs_embeds.shape[1] == self.hidden_size
         num_reqs = input_batch.num_reqs
         max_query_len = int(input_batch.num_scheduled_tokens.max())
         grid = (num_reqs, triton.cdiv(max_query_len, TOKEN_BLOCK))
@@ -90,6 +91,7 @@ class PromptEmbedsState:
             input_batch.idx_mapping,
             input_batch.query_start_loc,
             num_computed_tokens,
+            input_batch.positions if num_computed_tokens is None else None,
             self.hidden_size,
             TOKEN_BLOCK=TOKEN_BLOCK,
             BLOCK_SIZE=1024,
@@ -106,6 +108,7 @@ def _apply_prompt_embeds_kernel(
     idx_mapping_ptr,
     query_start_loc_ptr,
     num_computed_tokens_ptr,
+    positions_ptr,
     hidden_size: tl.constexpr,
     TOKEN_BLOCK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -113,14 +116,18 @@ def _apply_prompt_embeds_kernel(
     batch_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
     embeds_len = tl.load(embeds_lens_ptr + req_state_idx)
-    num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
+    num_computed = 0
+    if positions_ptr is None:
+        num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
     if num_computed >= embeds_len:
         # No prompt embeds for this request, or they are fully consumed.
         return
 
     query_start = tl.load(query_start_loc_ptr + batch_idx)
     query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
-    num_rows = tl.minimum(query_end - query_start, embeds_len - num_computed)
+    num_rows = query_end - query_start
+    if positions_ptr is None:
+        num_rows = tl.minimum(num_rows, embeds_len - num_computed)
 
     t_start = tl.program_id(1) * TOKEN_BLOCK
     if t_start >= num_rows:
@@ -136,10 +143,15 @@ def _apply_prompt_embeds_kernel(
         t = t_start + t_offset
         if t < num_rows:
             src_row = (num_computed + t).to(tl.int64)
+            if positions_ptr is not None:
+                # Draft prefill consumes the next row, including across chunks.
+                src_row = tl.load(positions_ptr + query_start + t) + 1
             is_token_id = 0
             if mask_int != 0:
-                is_token_id = tl.load(mask_ptr + src_row).to(tl.int32)
-            if is_token_id == 0:
+                is_token_id = tl.load(
+                    mask_ptr + src_row, mask=src_row < embeds_len, other=1
+                ).to(tl.int32)
+            if (src_row < embeds_len) & (is_token_id == 0):
                 dst_row = (query_start + t).to(tl.int64)
                 for h in tl.range(0, hidden_size, BLOCK_SIZE):
                     offs = h + tl.arange(0, BLOCK_SIZE)

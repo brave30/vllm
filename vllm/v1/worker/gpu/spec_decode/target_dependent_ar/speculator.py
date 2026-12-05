@@ -11,6 +11,7 @@ from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states.prompt_embeds import PromptEmbedsState
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
@@ -37,6 +38,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.max_num_reqs, dtype=torch.int64, device=device
         )
 
+        self.prompt_embeds_state: PromptEmbedsState | None = None
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
@@ -193,6 +195,20 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             max_query_len,
             input_batch.decode_graph_eligible,
         )
+        embed_batch = None
+        if (
+            input_batch.has_prefill
+            and self.prompt_embeds_state is not None
+            and any(
+                r in self.prompt_embeds_state.gpu_tensors for r in input_batch.req_ids
+            )
+        ):
+            embed_batch = input_batch
+            if (
+                self.pcp_manager is not None
+                and self.pcp_manager.draft_prefill_batch is not None
+            ):
+                embed_batch = self.pcp_manager.draft_prefill_batch
         prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
             self.prefill_cudagraph_manager,
             num_reqs,
@@ -203,7 +219,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             max_query_len=(
                 int(max_query_len) if input_batch.decode_graph_eligible else None
             ),
-            need_eager=is_profile,
+            need_eager=is_profile or embed_batch is not None,
             dp_sync_state=dp_sync_state,
             parallel_config=self.vllm_config.parallel_config,
         )
@@ -242,6 +258,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
                 mm_inputs=mm_inputs,
+                embed_batch=embed_batch,
                 skip_sample=num_speculative_tokens == 0,
             )
         self.on_prefill_end(num_reqs)
@@ -278,6 +295,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        embed_batch: InputBatch | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -310,6 +328,14 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                     is_multimodal=is_mm_embed,
                 )
                 inputs_embeds = self.inputs_embeds[:num_tokens]
+
+            if embed_batch is not None:
+                assert self.prompt_embeds_state is not None
+                if inputs_embeds is None:
+                    inputs_embeds = self.model.embed_input_ids(
+                        input_buffers.input_ids[:num_tokens]
+                    )
+                self.prompt_embeds_state.apply(embed_batch, None, inputs_embeds)
 
             model_inputs = dict(
                 input_ids=input_buffers.input_ids[:num_tokens],
@@ -345,6 +371,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        embed_batch: InputBatch | None = None,
         skip_sample: bool = False,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
@@ -362,6 +389,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            embed_batch=embed_batch,
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
